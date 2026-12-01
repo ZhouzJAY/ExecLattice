@@ -260,6 +260,10 @@ $env:PYTHONPATH = (Resolve-Path .\src).Path
 .\.venv\Scripts\python.exe .\scripts\verify-lan.py --scratch-root $env:TEMP
 ```
 
+## Windows CI
+
+On pushes and pull requests targeting `main`, GitHub Actions checks the source manifest, builds and reviews a wheel, and runs the regression suite against that installed wheel. A separate step runs the HTTPS and MCP process check from the reviewed source on the Windows runner. [Windows CI runs](https://github.com/ZhouzJAY/ExecLattice/actions/workflows/windows-ci.yml)
+
 ## Two-computer validation for v0.54.0.dev8
 
 On 2026-11-25, a maintainer installed the [published v0.54.0.dev8 wheel](https://github.com/ZhouzJAY/ExecLattice/releases/tag/v0.54.0.dev8) on two Windows x64 computers and verified its SHA-256 on both. The controller and worker ran under standard Windows accounts on a trusted LAN. The interruption tests cut only the test HTTPS connection.

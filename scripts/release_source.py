@@ -10,6 +10,7 @@ import unicodedata
 from pathlib import Path
 
 _MANIFEST = "release-files.txt"
+_WINDOWS_CI_WORKFLOW = ".github/workflows/windows-ci.yml"
 LICENSE_FILES = ("LICENSE", "NOTICE")
 _REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _NAME = re.compile(r"(?:\.gitignore|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)(?:/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)*")
@@ -34,7 +35,7 @@ _RULES = (
 
 
 def _safe_name(name: str) -> bool:
-    return (
+    return name == _WINDOWS_CI_WORKFLOW or (
         _NAME.fullmatch(name) is not None
         and all(part.split(".", 1)[0].casefold() not in _RESERVED for part in name.split("/"))
     )
@@ -145,7 +146,7 @@ def _manifest_names(data: bytes, private_terms: tuple[str, ...]) -> tuple[str, .
     if len({name.casefold() for name in names}) != len(names):
         raise SourcePrivacyError("duplicate-source", _MANIFEST)
     if any(not _safe_name(name) or (
-        name not in {".gitignore", *LICENSE_FILES} and Path(name).suffix not in {".py", ".md", ".toml", ".txt"}
+        name not in {".gitignore", _WINDOWS_CI_WORKFLOW, *LICENSE_FILES} and Path(name).suffix not in {".py", ".md", ".toml", ".txt"}
     ) for name in names):
         raise SourcePrivacyError("invalid-source-name", _MANIFEST)
     return names

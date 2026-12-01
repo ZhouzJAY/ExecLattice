@@ -1,0 +1,68 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows / Python 3.13
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          architecture: x64
+
+      - name: Build and review the wheel
+        run: |
+          $source = Join-Path $env:RUNNER_TEMP 'execlattice-reviewed'
+          $dist = Join-Path $env:RUNNER_TEMP 'execlattice-dist'
+          $reviewedFiles = @(Get-Content -LiteralPath release-files.txt | Where-Object { $_ -and -not $_.StartsWith("#") })
+          $trackedFiles = @(git ls-files)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Compare-Object -ReferenceObject $reviewedFiles -DifferenceObject $trackedFiles -CaseSensitive) {
+            throw "Tracked files differ from the reviewed source manifest."
+          }
+          python scripts/release_source.py --out $source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip wheel --no-deps --wheel-dir $dist $source
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $wheels = @(Get-ChildItem -LiteralPath $dist -Filter '*.whl' -File)
+          if ($wheels.Count -ne 1) { throw 'Expected exactly one wheel.' }
+          $wheel = $wheels[0].FullName
+          python scripts/release_artifacts.py --wheel $wheel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8 -Value "EXECLATTICE_CI_WHEEL=$wheel"
+
+      - name: Install the reviewed wheel with MCP and test dependencies
+        run: python -m pip install "$($env:EXECLATTICE_CI_WHEEL)[mcp,test]"
+
+      - name: Run package regression tests
+        run: python -m pytest -q -p no:cacheprovider tests
+
+      - name: Verify HTTPS pairing, tasks, receipt recovery and revocation
+        run: |
+          $env:PYTHONPATH = (Resolve-Path (Join-Path $env:RUNNER_TEMP 'execlattice-reviewed/src')).Path
+          $source = Join-Path $env:RUNNER_TEMP 'execlattice-reviewed'
+          python (Join-Path $source 'scripts/verify-lan.py') --scratch-root $env:RUNNER_TEMP
