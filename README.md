@@ -8,67 +8,104 @@ ExecLattice gives an agent explicit access to a computer's files and command exe
 - List, search, read, and verify file SHA-256 checksums. With the worker owner's full-access choice, also write text files and run commands as that Windows user.
 - Keep a task ID and use it to query, wait for, or cancel the original task. Revoking a worker blocks new tasks for that device.
 
-Use two Windows x64 computers on the same trusted local network. Install Python 3.13 or later on both computers. Run the worker in a standard Windows user account. That account's file and process permissions apply to every task.
+## Install the published preview
 
-## Install and pair
+Use two Windows x64 computers on the same trusted local network. The **controller** submits tasks and stores receipts. The **worker** runs on the computer with the files. Use a standard Windows user account for the worker. Its Windows permissions apply to each task.
 
-### Check Python on both computers
+### 1. Select Python on both computers
 
-Run this version check in PowerShell on both computers.
-
-```powershell
-py -3.13 --version
-```
-
-The examples use Python 3.13, so this should print `Python 3.13.x`. If you have a later supported version, substitute its version number in the check and the `py` commands below. If `py` is unavailable, try `python --version`. When it reports Python 3.13 or later, use `python` in place of `py -3.13` below.
-
-If neither command reports a supported version, or the only result is a Microsoft Store prompt, install 64-bit Python for Windows, open a new PowerShell window, and check again. [Python for Windows](https://www.python.org/downloads/windows/)
-
-Create the virtual environment and install the package from a folder you own, using the same Windows account that will run ExecLattice.
-
-### Set up the controller and worker
-
-On the controller, open PowerShell in the preview source folder. Create a virtual environment and install the controller with the optional MCP adapter.
+Use an existing 64-bit Python 3.13 or later. With the Windows Python launcher, select the interpreter in PowerShell.
 
 ```powershell
-py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install ".[mcp]"
+$python = py -3.13 -c 'import sys; print(sys.executable)'
 ```
 
-You can install the wheel by passing its file path to pip. Append `[mcp]` to the wheel path to install the controller's MCP adapter. Use the preview source folder for the example files below.
+If you use a later Python version, select it in the command. If a supported `python` command is already available without the launcher, use it in place of `py -3.13`. You can also set `$python` to the full path to an existing `python.exe`. If Python is unavailable or the command opens the Microsoft Store, install the official Windows x64 Python package for the current user with pip included. Open a fresh PowerShell window and select the interpreter again. [Python for Windows](https://www.python.org/downloads/windows/)
 
-Enter the controller's LAN IPv4 address. Keep the controller running in its own terminal.
+For a local development or CI installation, you can also select the full path to the interpreter from Python's official NuGet distribution. [Python's Windows NuGet instructions](https://docs.python.org/3.13/using/windows.html#the-nuget-org-packages)
+
+```powershell
+& $python -c "import struct, sys; assert sys.version_info >= (3, 13) and struct.calcsize('P') == 8; print(sys.version, sys.executable)"
+if ($LASTEXITCODE -ne 0) { throw "Select a 64-bit Python 3.13 or later." }
+```
+
+### 2. Download and install on both computers
+
+Open PowerShell in an empty local folder you own on each computer. Keep using that folder for the commands on that computer. The example pins the public dev11 wheel and checks its SHA-256 before installing it. [GitHub release](https://github.com/ZhouzJAY/ExecLattice/releases/tag/v0.54.0.dev11)
+
+```powershell
+$release = '0.54.0.dev11'
+$wheel = "execlattice_lan_preview-$release-py3-none-any.whl"
+$url = "https://github.com/ZhouzJAY/ExecLattice/releases/download/v$release/$wheel"
+$expectedHash = '7273d9fb2759d602772d2c0c7ddc40a4ab5432a1ac59914fd57e02f2a956aebc'
+
+curl.exe --fail --location --retry 2 --max-time 120 --output $wheel $url
+if ($LASTEXITCODE -ne 0) { throw "Download failed. Open the GitHub release and save the wheel asset in this folder." }
+if ((Get-FileHash -LiteralPath $wheel -Algorithm SHA256).Hash -ne $expectedHash) {
+    throw "Wheel SHA-256 mismatch. Get a fresh copy from the GitHub release before installing."
+}
+
+& $python -m venv .venv
+if ($LASTEXITCODE -ne 0) { throw "Could not create the virtual environment." }
+.\.venv\Scripts\python.exe -m pip --disable-pip-version-check install --timeout 30 --retries 2 ".\$wheel"
+if ($LASTEXITCODE -ne 0) { throw "Install failed. See the package download instructions below." }
+.\.venv\Scripts\python.exe -c 'import execlattice; print(execlattice.__version__)'
+```
+
+Both computers should print `0.54.0.dev11`. If using the browser, save the wheel with its original name and start with the SHA-256 check once downloaded.
+
+<details>
+<summary>If pip cannot download dependencies</summary>
+
+On a trusted computer with the same Windows architecture and Python major and minor version, use the same release wheel and virtual environment to download the wheels into a local folder.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip download --only-binary=:all: --dest .\wheelhouse ".\$wheel"
+```
+
+Copy the `wheelhouse` folder to the other computer through a trusted channel. From its install folder, run this against the GitHub wheel you already verified. Keep the default HTTPS certificate checks for online downloads.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --no-index --find-links .\wheelhouse ".\$wheel"
+.\.venv\Scripts\python.exe -c 'import execlattice; print(execlattice.__version__)'
+```
+
+</details>
+
+### 3. Start the controller
+
+On the controller, enter its LAN IPv4 address and run the following from the same folder. Keep this terminal open.
 
 ```powershell
 $controllerAddress = Read-Host "Controller LAN IPv4 address"
-$controllerUrl = "https://${controllerAddress}:8765"
-.\.venv\Scripts\execlattice.exe init-controller --url $controllerUrl
-.\.venv\Scripts\execlattice.exe controller --host $controllerAddress --port 8765
+$controllerPort = 8765
+$controllerUrl = "https://$($controllerAddress):$controllerPort"
+$controller = ".\.venv\Scripts\execlattice.exe"
+& $controller init-controller --url $controllerUrl
+& $controller controller --host $controllerAddress --port $controllerPort
 ```
 
-If Windows Firewall blocks the connection, ask the controller's administrator to allow inbound TCP 8765 on the private network profile for the intended worker address. The worker initiates the connection. Keep the controller on the trusted network and leave router port forwarding disabled.
+If port 8765 is already in use, choose a free port before initializing the controller and use that port in the worker's HTTPS address. If Windows Firewall blocks the connection, ask the controller's administrator about allowing TCP to that port on the private profile for the intended worker address. The worker initiates the connection. Keep this service on the trusted LAN.
 
-On the worker, open PowerShell in a copy of the preview source folder that you own. Transfer only `.execlattice-lan/controller/server-cert.pem` from the controller and save it as `server-cert.pem` in this folder. Keep the controller key and configuration files on the controller. Use the same worker folder for the remaining commands.
+Copy `.execlattice-lan/controller/server-cert.pem` to the worker's install folder as `server-cert.pem`. Share only this public certificate. Keep the controller's private key, operator configurations and receipt storage on the controller.
+
+### 4. Pair the worker
+
+On the worker, create a sample file and initialize the worker. Use the controller URL from step 3.
 
 ```powershell
-py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install .
 $worker = ".\.venv\Scripts\execlattice.exe"
-New-Item -ItemType Directory -Path .\sample-workspace
-Copy-Item .\examples\hello.txt .\sample-workspace\hello.txt
+New-Item -ItemType Directory -Path .\sample-workspace | Out-Null
+Set-Content -LiteralPath .\sample-workspace\hello.txt -Value 'Hello from ExecLattice.' -Encoding ascii
+(Get-Item -LiteralPath .\sample-workspace\hello.txt).Length
+Get-FileHash -LiteralPath .\sample-workspace\hello.txt -Algorithm SHA256
 $controllerUrl = Read-Host "Controller HTTPS address"
 & $worker init-worker --url $controllerUrl --ca-file .\server-cert.pem --root .\sample-workspace --name "Demo worker"
 ```
 
-Compare the certificate SHA-256 printed by both initialization commands before pairing. The worker also prints its device ID. Choose the access mode at initialization with the worker owner's approval.
+Compare the certificate SHA-256 printed by both initialization commands. Copy the device ID shown by `init-worker`. The default configuration limits file operations to the sample root and includes a fixed Python version-check command. The wider `--access-mode` options require the worker owner's approval.
 
-| Mode | What the controller can request |
-| --- | --- |
-| Default in the example | Read and hash files in the sample root and run a fixed Python version-check command. |
-| `--access-mode read-only` | Read and hash files in the sample root and inspect files that the Windows account can read, including paths outside the sample root. |
-| `--access-mode full` | Inspect and modify files and run commands using the Windows account's access. Commands run without automatic elevation. |
-
-In a second controller terminal, generate a one-time code for that UUID. Read the value locally and provide it to the intended worker operator through a trusted channel. It expires in five minutes.
+In a second controller terminal, return to the same install folder and create a one-time code. It expires in five minutes.
 
 ```powershell
 $workerId = Read-Host "Device ID shown on the worker"
@@ -77,24 +114,52 @@ $codePath = Join-Path .\.execlattice-lan\controller $codeName
 .\.venv\Scripts\execlattice.exe pair-code --device-id $workerId --out $codePath
 ```
 
-Read the code from that file in a private session and enter it at the worker's hidden prompt. Start the worker in the same terminal.
+Read the code locally and share it through a private channel with the intended worker operator. In the worker's terminal, enter it at the hidden prompt and leave the worker running.
 
 ```powershell
 & $worker pair
 & $worker worker
 ```
 
-## Run a sample
+### 5. Read the sample and reopen its receipt
 
-On the controller, list devices and read the sample. The result includes the original task ID and SHA-256.
+In the second controller terminal, check that your device shows `readiness_reason` as `ready`. If it says `waiting_for_heartbeat`, leave the worker running and check again.
 
 ```powershell
-.\.venv\Scripts\execlattice.exe devices
-$workerId = Read-Host "Device ID"
-.\.venv\Scripts\execlattice.exe submit --device-id $workerId --path hello.txt --wait
-$taskId = Read-Host "Original task ID"
-.\.venv\Scripts\execlattice.exe task $taskId
+$controller = ".\.venv\Scripts\execlattice.exe"
+& $controller devices
 ```
+
+Read `hello.txt` once. Compare the reported size and SHA-256 with the worker's sample. Save the task ID to use in a later PowerShell session.
+
+```powershell
+$receipt = & $controller submit --device-id $workerId --root workspace --path hello.txt --wait | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $receipt.state -ne 'succeeded') { throw "File read did not succeed." }
+$receipt.result | Select-Object size_bytes, sha256
+$receipt.task_id | Set-Content -LiteralPath .\first-task-id.txt -Encoding ascii
+```
+
+Close the second controller terminal. Leave the server in its original terminal. Open a new PowerShell window in the controller's install folder and fetch the same receipt, using the saved task ID.
+
+```powershell
+$taskId = (Get-Content -LiteralPath .\first-task-id.txt -Raw).Trim()
+$original = .\.venv\Scripts\execlattice.exe task $taskId | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $original.task_id -ne $taskId -or $original.state -ne 'succeeded') {
+    throw "The saved successful receipt was not found."
+}
+$original | Select-Object task_id, state
+$original.result | Select-Object size_bytes, sha256
+```
+
+Check that the task ID, `succeeded` state, size and SHA-256 match the earlier result. A repeated task lookup reads the recorded result. For recovery by an operation ID after a lost submit response, see [Use the Python SDK](#use-the-python-sdk).
+
+### Worker access and readiness
+
+| Mode | What the controller can request |
+| --- | --- |
+| Default in the walkthrough | Read and hash files within the sample root and run a fixed Python version-check command. |
+| `--access-mode read-only` | Read and hash files in the sample root and inspect files that the Windows account can read, including paths outside the sample root. |
+| `--access-mode full` | Inspect and modify files and run commands using the Windows account's access. Commands run without automatic elevation. |
 
 The CLI `devices` command and the MCP `list_devices` tool return `status`, `sdk_ready`, and `readiness_reason`. A newly paired device can appear `online` before it is ready to run SDK tasks.
 
@@ -105,6 +170,14 @@ The CLI `devices` command and the MCP `list_devices` tool return `status`, `sdk_
 | `binding_unconfirmed` | The device appears online without a known execution owner. |
 | `offline` | The device has no recent contact. |
 | `revoked` | The controller has revoked the device credential. |
+
+### Optional MCP setup
+
+Install the MCP adapter from the same wheel on the controller. Replace the wheel name if you installed a different release.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install ".\execlattice_lan_preview-0.54.0.dev11-py3-none-any.whl[mcp]"
+```
 
 For Codex, add a local stdio MCP server using the full paths on the controller. Replace the example paths in this configuration.
 
