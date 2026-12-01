@@ -12,7 +12,7 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from .protocol import TERMINAL_STATES, new_id, utc_now, validate_transition
+from .protocol import MAX_FILE_SHA256_BYTES, TERMINAL_STATES, new_id, utc_now, validate_transition
 from .security import digest, new_secret
 from .worker_identity import execution_owner_id
 from .worker_session import worker_session_id
@@ -1064,6 +1064,11 @@ class Store:
                 or result["exit_code"] != 0
             ):
                 raise StoreError("invalid_success_evidence", 422)
+        elif doc["executor_type"] == "file" and doc["action"] == "sha256":
+            if (not isinstance(result, dict) or result.keys() != {"size_bytes", "sha256"}
+                    or type(result["size_bytes"]) is not int or not 0 <= result["size_bytes"] <= MAX_FILE_SHA256_BYTES
+                    or not isinstance(result["sha256"], str) or re.fullmatch(r"[0-9a-f]{64}", result["sha256"]) is None):
+                raise StoreError("invalid_file_evidence", 422)
         else:
             import base64
 

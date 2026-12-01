@@ -20,6 +20,8 @@ import time
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from .protocol import MAX_FILE_SHA256_BYTES
+
 _NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SHELLS = {
     "cmd",
@@ -353,8 +355,32 @@ def _windows_long_path(path: Path) -> Path:
     return Path(buffer.value)
 
 
+def _windows_open_for_digest(path: Path) -> int:
+    """Hold a read handle that denies write and delete sharing while hashing."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                          wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    open_file.restype = wintypes.HANDLE
+    # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
+    handle = open_file(str(path), 0x80000000, 0x1, None, 3, 0x00200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+    except BaseException:
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle(handle)
+        raise
+
+
 @contextlib.contextmanager
-def _open_verified(root: Path, parts: list[str], *, expected_canonical: Path | None = None):
+def _open_verified(root: Path, parts: list[str], *, expected_canonical: Path | None = None,
+                   protect_content: bool = False):
     """Open first, verify the actual handle, and never read unverified contents."""
     expected = root.joinpath(*parts)
     root_identity = root.stat()
@@ -381,7 +407,8 @@ def _open_verified(root: Path, parts: list[str], *, expected_canonical: Path | N
                 # (including app-private state). Do not re-expand and replace it
                 # after an alias can have changed its target.
                 canonical_expected = os.path.normcase(str(expected_canonical))
-            fd = os.open(expected, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+            fd = (_windows_open_for_digest(expected) if protect_content
+                  else os.open(expected, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT))
             if os.path.normcase(str(_windows_final_path(fd))) != canonical_expected:
                 raise ExecutionDenied("Opened file escaped the authorized path")
         else:
@@ -394,7 +421,7 @@ def _open_verified(root: Path, parts: list[str], *, expected_canonical: Path | N
                 descriptors.append(directory)
             fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (protect_content and _is_link(info)):
             raise ExecutionDenied("Only regular files with a single hard link are readable")
         yield fd, info
         after = root.stat()
@@ -409,7 +436,8 @@ def _open_verified(root: Path, parts: list[str], *, expected_canonical: Path | N
             os.close(descriptor)
 
 
-def _file_read(parameters: dict, policy: dict, cancel: threading.Event) -> dict:
+@contextlib.contextmanager
+def _open_authorized_file(parameters: dict, policy: dict, *, protect_content: bool = False):
     if set(parameters) != {"root", "path"}:
         raise ExecutionDenied("File reads require exactly root and path")
     root_name = parameters["root"]
@@ -429,7 +457,12 @@ def _file_read(parameters: dict, policy: dict, cancel: threading.Event) -> dict:
             if _is_link(current.lstat()):
                 raise ExecutionDenied("Symbolic links and reparse points are forbidden")
         expected = _windows_long_path(root.joinpath(*parts))
-    with _open_verified(root, parts, expected_canonical=expected) as (fd, before):
+    with _open_verified(root, parts, expected_canonical=expected, protect_content=protect_content) as opened:
+        yield opened
+
+
+def _file_read(parameters: dict, policy: dict, cancel: threading.Event) -> dict:
+    with _open_authorized_file(parameters, policy) as (fd, before):
         if before.st_size > policy["max_file_bytes"]:
             return _failure("FILE_TOO_LARGE", "File exceeds the configured byte limit")
         data = bytearray()
@@ -461,6 +494,37 @@ def _file_read(parameters: dict, policy: dict, cancel: threading.Event) -> dict:
         },
         "error": None,
     }
+
+
+def _file_metadata(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
+
+
+def _file_sha256(parameters: dict, policy: dict, timeout: int, cancel: threading.Event) -> dict:
+    deadline = time.monotonic() + timeout
+    digest, size = hashlib.sha256(), 0
+    with _open_authorized_file(parameters, policy, protect_content=True) as (fd, before):
+        if before.st_size > MAX_FILE_SHA256_BYTES:
+            return _failure("FILE_TOO_LARGE", "File exceeds the checksum byte limit")
+        while True:
+            if cancel.is_set():
+                return _failure("CANCELLED", "File checksum was cancelled", state="cancelled")
+            if time.monotonic() >= deadline:
+                return _failure("TIMED_OUT", "File checksum reached its time limit", state="timed_out")
+            chunk = os.read(fd, min(65536, MAX_FILE_SHA256_BYTES + 1 - size))
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_FILE_SHA256_BYTES:
+                return _failure("FILE_TOO_LARGE", "File exceeds the checksum byte limit")
+            digest.update(chunk)
+        if cancel.is_set():
+            return _failure("CANCELLED", "File checksum was cancelled", state="cancelled")
+        if time.monotonic() >= deadline:
+            return _failure("TIMED_OUT", "File checksum reached its time limit", state="timed_out")
+        if size != before.st_size or _file_metadata(os.fstat(fd)) != _file_metadata(before):
+            return _failure("FILE_CHANGED", "File changed during checksum calculation")
+    return {"state": "succeeded", "result": {"size_bytes": size, "sha256": digest.hexdigest()}, "error": None}
 
 
 class _WindowsJob:
@@ -867,6 +931,8 @@ def execute_task(task: dict, policy: dict, cancel: threading.Event | None = None
         operation = task.get("executor_type"), task.get("action")
         if operation == ("file", "read"):
             return _file_read(task["parameters"], policy, cancel)
+        if operation == ("file", "sha256"):
+            return _file_sha256(task["parameters"], policy, timeout, cancel)
         if operation == ("command", "run"):
             return _command_run(task["parameters"], policy, timeout, cancel)
         if operation[0] == "workspace":

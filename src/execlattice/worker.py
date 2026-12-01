@@ -18,7 +18,7 @@ import httpx
 from . import __version__
 from .client import APIError, ControllerClient
 from .executors import execute_task, validate_policy
-from .protocol import TERMINAL_STATES, CommandParameters, FileParameters, ReportRequest, TaskRequest
+from .protocol import MAX_FILE_SHA256_BYTES, TERMINAL_STATES, CommandParameters, FileParameters, ReportRequest, TaskRequest
 from .task_lanes import MAX_ACTIVE_TASKS, concurrency_capability, task_lane, valid_task_concurrency
 from .task_notifications import (
     notification_capability,
@@ -34,6 +34,22 @@ from .worker_report_isolation import report_isolation_capability, valid_report_i
 
 class WorkerAccessEnded(RuntimeError):
     """The controller no longer accepts this worker's authority."""
+
+
+def _file_capability(policy: dict, *, sha256: bool) -> dict:
+    read_limit = f"read up to {policy['max_file_bytes']} bytes"
+    limits = [read_limit, f"sha256 up to {MAX_FILE_SHA256_BYTES} bytes"] if sha256 else ["max 64 KiB"]
+    return {
+        "executor_type": "file",
+        "actions": ["read", "sha256"] if sha256 else ["read"],
+        "available": bool(policy["roots"]),
+        "roots": sorted(policy["roots"]),
+        "permission": "read-only authorized root",
+        "verification": "sha256 and size_bytes",
+        "parameters_schema": FileParameters.model_json_schema(),
+        "dependencies": ["local filesystem"],
+        "limitations": [*limits, "no symlinks/reparse points"],
+    }
 
 
 def describe_capabilities(policy: dict) -> list[dict]:
@@ -54,17 +70,7 @@ def describe_capabilities(policy: dict) -> list[dict]:
             "dependencies": ["locally configured executable"],
             "limitations": ["no interactive input", "no shell"],
         },
-        {
-            "executor_type": "file",
-            "actions": ["read"],
-            "available": bool(policy["roots"]),
-            "roots": sorted(policy["roots"]),
-            "permission": "read-only authorized root",
-            "verification": "sha256 and size_bytes",
-            "parameters_schema": FileParameters.model_json_schema(),
-            "dependencies": ["local filesystem"],
-            "limitations": ["max 64 KiB", "no symlinks/reparse points"],
-        },
+        _file_capability(policy, sha256=False),
     ]
     mode = policy.get("desktop_access", {}).get("mode")
     if mode in {"full", "read_only"}:
@@ -510,6 +516,7 @@ def run_worker(
     report_stop = threading.Event()
     report_admission = threading.Lock()
     poll_supported = False
+    sha256_enabled = False
     capacity = 1
 
     def accept_claim(task) -> None:
@@ -646,6 +653,10 @@ def run_worker(
                 else:
                     heartbeat = send_heartbeat(client, caps)
                 last_contact = time.monotonic()
+                sha256_supported = heartbeat.get("file_sha256") is True
+                if sha256_supported != sha256_enabled:
+                    sha256_enabled = sha256_supported
+                    caps[1] = _file_capability(policy, sha256=sha256_enabled)
                 poll_supported = (not getattr(client, "_legacy_worker_poll", False)
                                   and valid_worker_poll(heartbeat.get("worker_poll")))
                 supported_report = (poll_supported and not getattr(client, "_legacy_worker_report_isolation", False)
@@ -791,6 +802,11 @@ def run_worker(
                     immediate = True
             except APIError as exc:
                 status("reconnecting")
+                if sha256_enabled and exc.status == 422 and exc.code == "invalid_capability":
+                    # A rolled-back controller rejects the advertisement before dispatch.
+                    sha256_enabled = False
+                    caps[1] = _file_capability(policy, sha256=False)
+                    continue
                 if (using_poll and poll_inflight and poll_isolation_sent and exc.status == 422
                         and exc.code == "invalid_request_schema"):
                     # An older/rolled-back Controller rejected the new body

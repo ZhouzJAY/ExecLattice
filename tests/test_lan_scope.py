@@ -1,3 +1,7 @@
+import hashlib
+import os
+from threading import Event
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -6,7 +10,9 @@ from fastapi.testclient import TestClient
 
 from execlattice.client import APIError, ControllerClient
 from execlattice.controller import create_app
+from execlattice import executors
 from execlattice.lan_sdk import LanReceiptLookup, LanSdkError, LanSession
+from execlattice.protocol import MAX_FILE_SHA256_BYTES
 from execlattice.store import Store
 
 ADMIN = {"Authorization": "Bearer " + "a" * 40}
@@ -17,7 +23,7 @@ SESSION = {"version": 1, "instance_id": "e" * 32}
 OPERATION_KEY = "agent-" + "f" * 64
 
 
-def capabilities(owner=OWNER, *, mode="full"):
+def capabilities(owner=OWNER, *, mode="full", file_actions=None):
     command = {
         "executor_type": "command",
         "available": True,
@@ -30,12 +36,20 @@ def capabilities(owner=OWNER, *, mode="full"):
     actions = ["list", "search", "read"]
     if mode == "full":
         actions.append("write")
-    return [command, {
+    result = [command, {
         "executor_type": "workspace",
         "available": True,
         "actions": actions,
         "mode": mode,
     }]
+    if file_actions is not None:
+        result.append({
+            "executor_type": "file",
+            "available": True,
+            "actions": file_actions,
+            "roots": ["workspace"],
+        })
+    return result
 
 
 def pair_device(store, client, *, owner=OWNER):
@@ -323,3 +337,107 @@ def test_fresh_sdk_lookup_recovers_scoped_receipt_without_live_worker(paired, mo
             with pytest.raises(LanSdkError, match="^task_not_found$") as error:
                 wrong_scope.get_task(task_id)
             assert error.value.status == 404
+
+
+def test_file_hash_respects_legacy_capabilities_and_preserves_original_receipt(paired, tmp_path):
+    _, client, device_id, worker_headers = paired
+    body = {**request_body(device_id), "executor_type": "file", "action": "sha256",
+            "parameters": {"root": "workspace", "path": "sample.bin"}}
+    legacy = heartbeat(client, worker_headers, mode="read_only", file_actions=["read"])
+    assert legacy.status_code == 200 and legacy.json()["file_sha256"] is True
+    assert_error(submit(client, body), 403, "capability_or_policy_denied")
+
+    assert heartbeat(client, worker_headers, mode="read_only", file_actions=["read", "sha256"]).status_code == 200
+    outside_root = {**body, "parameters": {"root": "unlisted", "path": "sample.bin"}}
+    assert_error(submit(client, outside_root), 403, "capability_or_policy_denied")
+
+    created = submit(client, body)
+    assert created.status_code == 200, created.text
+    task_id = created.json()["task_id"]
+    claim = client.post("/v1/worker/claim", headers=worker_headers)
+    assert claim.status_code == 200, claim.text
+    assert claim.json()["task"]["task_id"] == task_id
+    worker_resource = f"/v1/worker/tasks/{task_id}"
+    assert client.post(worker_resource + "/start", headers=worker_headers).status_code == 200
+
+    payload = b"sample file for digest only\n" * 4096
+    (tmp_path / "sample.bin").write_bytes(payload)
+    policy = {"roots": {"workspace": str(tmp_path)}, "desktop_access": {"mode": "read_only"}}
+    report = executors.execute_task(claim.json()["task"], policy)
+    result = {"size_bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+    assert report == {"state": "succeeded", "result": result, "error": None}
+    for bogus_result in (
+        {**result, "content_b64": "YQ=="},
+        {**result, "size_bytes": True},
+        {**result, "size_bytes": MAX_FILE_SHA256_BYTES + 1},
+        {**result, "sha256": "x" * 64},
+    ):
+        invalid = client.post(worker_resource + "/report", headers=worker_headers,
+                              json={**report, "result": bogus_result})
+        assert_error(invalid, 422, "invalid_file_evidence")
+    assert lookup(client, device_id)["state"] == "running"
+    assert client.post(worker_resource + "/report", headers=worker_headers, json=report).status_code == 200
+
+    assert client.post(f"/v1/devices/{device_id}/revoke", headers=ADMIN).status_code == 200
+    receipt = lookup(client, device_id)
+    assert (receipt["task_id"], receipt["state"], receipt["result"]) == (task_id, "succeeded", result)
+    assert_error(submit(client, {**body, "idempotency_key": "agent-" + "1" * 64}), 404, "device_not_found")
+
+
+def test_file_hash_stays_root_scoped_and_keeps_the_normal_read_limit(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (tmp_path / "outside.bin").write_bytes(b"outside configured root")
+    (workspace / "large.bin").write_bytes(b"b" * 65537)
+    (workspace / "empty.bin").touch()
+    policy = {"roots": {"workspace": str(workspace)}}
+
+    def execute(action, path, cancel=None):
+        return executors.execute_task({"executor_type": "file", "action": action,
+                                       "parameters": {"root": "workspace", "path": path}}, policy, cancel)
+
+    assert execute("sha256", "../outside.bin")["error"]["code"] == "POLICY_DENIED"
+    assert execute("read", "large.bin")["error"]["code"] == "FILE_TOO_LARGE"
+    assert execute("sha256", "empty.bin")["result"] == {
+        "size_bytes": 0, "sha256": hashlib.sha256(b"").hexdigest(),
+    }
+
+    monkeypatch.setattr(executors, "MAX_FILE_SHA256_BYTES", 65536)
+    assert execute("sha256", "large.bin")["error"]["code"] == "FILE_TOO_LARGE"
+
+
+@pytest.mark.parametrize(("interrupt", "state", "code"), [
+    ("cancel", "cancelled", "CANCELLED"),
+    ("modify", "failed", "FILE_CHANGED"),
+])
+def test_file_hash_discards_partial_digest(tmp_path, monkeypatch, interrupt, state, code):
+    path = tmp_path / "sample.bin"
+    path.write_bytes(b"sample for bounded reads" * 4096)
+    policy = {"roots": {"workspace": str(tmp_path)}}
+    task = {"executor_type": "file", "action": "sha256",
+            "parameters": {"root": "workspace", "path": "sample.bin"}}
+    cancelled = Event()
+    native_read, native_fstat = os.read, os.fstat
+    read_fd = None
+
+    def read_and_interrupt(fd, length):
+        nonlocal read_fd
+        chunk = native_read(fd, length)
+        if chunk:
+            read_fd = fd
+            if interrupt == "cancel":
+                cancelled.set()
+        return chunk
+
+    def stat_after_read(fd):
+        info = native_fstat(fd)
+        if interrupt == "modify" and fd == read_fd:
+            return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino, st_size=info.st_size,
+                                   st_mtime_ns=info.st_mtime_ns + 1, st_ctime_ns=info.st_ctime_ns,
+                                   st_nlink=info.st_nlink)
+        return info
+
+    monkeypatch.setattr(os, "read", read_and_interrupt)
+    monkeypatch.setattr(os, "fstat", stat_after_read)
+    result = executors.execute_task(task, policy, cancelled)
+    assert (result["state"], result["result"], result["error"]["code"]) == (state, None, code)

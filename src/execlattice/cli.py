@@ -274,6 +274,7 @@ def build_parser() -> argparse.ArgumentParser:
             mode = command.add_mutually_exclusive_group(required=True)
             mode.add_argument("--profile")
             mode.add_argument("--path")
+            mode.add_argument("--sha256", metavar="PATH", help="Hash a file inside the selected root without returning its contents")
             command.add_argument("--root", default="workspace")
             command.add_argument("--timeout", type=int, default=30)
             command.add_argument("--idempotency-key")
@@ -403,11 +404,19 @@ def operator_command(client: ControllerClient, args):
     if args.command == "submit":
         from .protocol import TaskRequest
 
+        if args.profile is not None:
+            executor_type, action = "command", "run"
+            parameters = {"profile": args.profile}
+        else:
+            executor_type = "file"
+            action = "sha256" if args.sha256 is not None else "read"
+            path = args.sha256 if args.sha256 is not None else args.path
+            parameters = {"root": args.root, "path": path}
         body = TaskRequest(
             target_device_id=args.device_id,
-            executor_type="command" if args.profile else "file",
-            action="run" if args.profile else "read",
-            parameters={"profile": args.profile} if args.profile else {"root": args.root, "path": args.path},
+            executor_type=executor_type,
+            action=action,
+            parameters=parameters,
             timeout_seconds=args.timeout,
             idempotency_key=args.idempotency_key,
         ).model_dump()

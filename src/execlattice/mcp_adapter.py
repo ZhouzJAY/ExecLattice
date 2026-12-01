@@ -45,17 +45,25 @@ def create_mcp(client: ControllerClient):
         )
         return submit(body)
 
-    @server.tool()
-    def read_file(device_id: str, root: str, path: str, idempotency_key: str | None = None) -> dict:
-        """Queue a bounded read of a relative path inside an authorized root alias."""
+    def file_task(device_id, root, path, action, idempotency_key):
         body = TaskRequest(
             target_device_id=device_id,
             executor_type="file",
-            action="read",
+            action=action,
             parameters={"root": root, "path": path},
             idempotency_key=idempotency_key,
         )
         return submit(body)
+
+    @server.tool()
+    def read_file(device_id: str, root: str, path: str, idempotency_key: str | None = None) -> dict:
+        """Queue a bounded read of a relative path inside an authorized root alias."""
+        return file_task(device_id, root, path, "read", idempotency_key)
+
+    @server.tool()
+    def sha256_file(device_id: str, root: str, path: str, idempotency_key: str | None = None) -> dict:
+        """Queue a checksum within an authorized root. The result contains size and SHA-256 only."""
+        return file_task(device_id, root, path, "sha256", idempotency_key)
 
     def project_task(device_id, action, parameters, idempotency_key=None):
         body = TaskRequest(target_device_id=device_id, executor_type="workspace", action=action,

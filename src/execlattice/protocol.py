@@ -21,6 +21,7 @@ from .development_protocol import (
 )
 
 PROTOCOL_VERSION = "0.1"
+MAX_FILE_SHA256_BYTES = 256 * 1024 * 1024
 TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "timed_out", "unknown"})
 TRANSITIONS: dict[str, frozenset[str]] = {
     "queued": frozenset({"authorized", "failed", "cancelled"}),
@@ -89,7 +90,7 @@ class TaskRequest(ProtocolModel):
     protocol_version: Literal["0.1"] = PROTOCOL_VERSION
     target_device_id: str
     executor_type: Literal["command", "file", "workspace", "development"]
-    action: Literal["run", "list", "search", "read", "write"]
+    action: Literal["run", "list", "search", "read", "write", "sha256"]
     parameters: dict[str, Any]
     timeout_seconds: int = Field(default=30, ge=1, le=3600)
     idempotency_key: str | None = Field(default=None, min_length=8, max_length=128)
@@ -121,8 +122,8 @@ class TaskRequest(ProtocolModel):
                 raise ValueError("The command executor only supports run")
             self.parameters = CommandParameters.model_validate(self.parameters).model_dump()
         elif self.executor_type == "file":
-            if self.action != "read":
-                raise ValueError("The file executor only supports read")
+            if self.action not in {"read", "sha256"}:
+                raise ValueError("The file executor only supports read and sha256")
             self.parameters = FileParameters.model_validate(self.parameters).model_dump()
         elif self.executor_type == "development":
             if self.action != "run":

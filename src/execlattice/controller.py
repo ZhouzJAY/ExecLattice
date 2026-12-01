@@ -84,7 +84,7 @@ def validate_capabilities(caps: list[dict]) -> None:
                 raise StoreError("invalid_capability", 422)
             expected_actions = ["run"]
         elif executor == "file":
-            expected_actions = ["read"]
+            expected_actions = ["read", "sha256"] if cap.get("actions") == ["read", "sha256"] else ["read"]
         elif executor == "workspace":
             mode = cap.get("mode")
             if mode not in ("read_only", "full") or not cap["available"]:
@@ -316,6 +316,7 @@ def create_app(store: Store) -> FastAPI:
         validate_capabilities(body.capabilities)
         result = await asyncio.to_thread(store.heartbeat, device_id, body.capabilities, body.worker_version)
         result["worker_poll"] = worker_poll_capability()
+        result["file_sha256"] = True
         return result
 
     @app.post("/v1/worker/poll")
@@ -341,6 +342,7 @@ def create_app(store: Store) -> FastAPI:
         fresh, idle = await asyncio.to_thread(store.worker_poll_state, fence, claim=body.claim,
                                              active_task_ids=body.active_task_ids)
         fresh["worker_poll"] = result["worker_poll"]
+        fresh["file_sha256"] = True
         while (cursor is not None and body.claim and idle and fresh["task"] is None
                and time.monotonic() < deadline and not await request.is_disconnected()):
             waited_after = cursor
@@ -357,6 +359,7 @@ def create_app(store: Store) -> FastAPI:
             fresh, idle = await asyncio.to_thread(store.worker_poll_state, fence, claim=True,
                                                  active_task_ids=body.active_task_ids)
             fresh["worker_poll"] = result["worker_poll"]
+            fresh["file_sha256"] = True
             if cursor == waited_after:
                 # Timeout or a closed notifier ends this observation. The
                 # final fresh fence above still rejects a revoked session.

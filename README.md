@@ -5,7 +5,7 @@ ExecLattice gives an agent explicit access to a computer's files and command exe
 ## Supported in this preview
 
 - Pair a worker to a controller with a one-time code and an explicitly trusted controller certificate.
-- List, search, and read files. With the worker owner's full-access choice, also write text files and run commands as that Windows user.
+- List, search, read, and verify file SHA-256 checksums. With the worker owner's full-access choice, also write text files and run commands as that Windows user.
 - Keep a task ID and use it to query, wait for, or cancel the original task. Revoking a worker blocks new tasks for that device.
 
 Use two Windows x64 computers on the same trusted local network. Install Python 3.13 or later on both computers. Run the worker in a standard Windows user account. That account's file and process permissions apply to every task.
@@ -64,8 +64,8 @@ Compare the certificate SHA-256 printed by both initialization commands before p
 
 | Mode | What the controller can request |
 | --- | --- |
-| Default in the example | Read the sample root and run a fixed Python version-check command. |
-| `--access-mode read-only` | Read the sample root and inspect files that the Windows account can read, including paths outside the sample root. |
+| Default in the example | Read and hash files in the sample root and run a fixed Python version-check command. |
+| `--access-mode read-only` | Read and hash files in the sample root and inspect files that the Windows account can read, including paths outside the sample root. |
 | `--access-mode full` | Inspect and modify files and run commands using the Windows account's access. Commands run without automatic elevation. |
 
 In a second controller terminal, generate a one-time code for that UUID. Read the value locally and provide it to the intended worker operator through a trusted channel. It expires in five minutes.
@@ -123,6 +123,20 @@ The worker operator can stop the worker with Ctrl+C. To revoke the device creden
 ```powershell
 .\.venv\Scripts\execlattice.exe revoke $workerId --config .\.execlattice-lan\controller\admin.json
 ```
+
+## Check a file's SHA-256
+
+Use a `dev10` controller and worker for checksums. Check that `devices` lists `sha256` in the worker's `file` actions. Mixed-version pairs can continue to use ordinary file reads.
+
+The worker streams a regular file up to 256 MiB from a relative path inside an authorized root. The task result contains `size_bytes` and `sha256`. If the worker detects a change during the check, the task fails without returning a checksum. Use a file that is complete and closed by its writer.
+
+On the controller, use the worker ID from `devices`.
+
+```powershell
+.\.venv\Scripts\execlattice.exe submit --device-id $workerId --root workspace --sha256 hello.txt --wait
+```
+
+Through MCP, call `sha256_file` with the same device, root, and relative path. Use `get_task` with the returned task ID to read the result. In the Python SDK, pass `"file"` and `"sha256"` to `LanSession.submit` with `{"root": "workspace", "path": "hello.txt"}`. Save the operation ID before submitting so the receipt can be recovered after a disconnect.
 
 ## Verify a source installation
 
