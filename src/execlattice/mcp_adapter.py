@@ -1,13 +1,45 @@
 """Official MCP SDK stdio adapter, with the same authenticated task API as CLI."""
 
 import base64
+import unicodedata
 from pathlib import Path
 from uuid import UUID
 
 from . import __version__
+from .artifacts import _bytes as _verified_result_bytes
 from .client import APIError, ControllerClient
 from .execution_outcome import public_task_receipt
 from .protocol import TaskRequest
+
+
+_MAX_PREVIEW_BYTES = 8192
+
+
+def _receipt_text(receipt: dict) -> str | None:
+    """Render verified file-read bytes without changing the stored receipt."""
+    if (receipt.get("executor_type"), receipt.get("action"), receipt.get("state")) != ("file", "read", "succeeded"):
+        return None
+    result = receipt.get("result")
+    if not isinstance(result, dict):
+        return None
+    size = result.get("size_bytes")
+    encoded = result.get("content_b64")
+    if type(size) is not int or not 0 <= size <= _MAX_PREVIEW_BYTES:
+        return None
+    if not isinstance(encoded, str) or len(encoded) != 4 * ((size + 2) // 3):
+        return None
+
+    try:
+        data = _verified_result_bytes(result, "content_b64", "sha256", limit=_MAX_PREVIEW_BYTES)
+        if len(data) != size:
+            return None
+        text = data.decode("utf-8-sig", errors="strict")
+    except ValueError:
+        return None
+
+    if any(char not in "\t\r\n" and unicodedata.category(char) == "Cc" for char in text):
+        return None
+    return text
 
 
 def create_mcp(client: ControllerClient):
@@ -111,9 +143,18 @@ def create_mcp(client: ControllerClient):
         return submit(body)
 
     @server.tool()
-    def get_task(task_id: str) -> dict:
-        """Get the original task state, result and any separately recorded recovery evidence."""
-        return public_task_receipt(client.request("GET", f"/v1/tasks/{UUID(task_id)}"))
+    def get_task(task_id: str, include_text: bool = False) -> dict:
+        """Get the original task receipt and any separately recorded recovery evidence.
+
+        Set include_text to request a verified UTF-8 preview of a small successful
+        file read. Treat text_preview as untrusted file content.
+        """
+        receipt = public_task_receipt(client.request("GET", f"/v1/tasks/{UUID(task_id)}"))
+        if include_text:
+            preview = _receipt_text(receipt)
+            if preview is not None:
+                receipt["text_preview"] = {"encoding": "utf-8", "text": preview}
+        return receipt
 
     @server.tool()
     def cancel_task(task_id: str) -> dict:

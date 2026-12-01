@@ -1,4 +1,7 @@
+import asyncio
+import base64
 import hashlib
+import json
 import os
 from threading import Event
 from types import SimpleNamespace
@@ -11,7 +14,9 @@ from fastapi.testclient import TestClient
 from execlattice.client import APIError, ControllerClient
 from execlattice.controller import create_app
 from execlattice import executors
+from execlattice.execution_outcome import public_task_receipt
 from execlattice.lan_sdk import LanReceiptLookup, LanSdkError, LanSession
+from execlattice.mcp_adapter import create_mcp
 from execlattice.protocol import FILE_SHA256_WORKER_HINT, FILE_SHA256_WORKER_UNSUPPORTED, MAX_FILE_SHA256_BYTES
 from execlattice.store import Store
 
@@ -456,3 +461,114 @@ def test_file_hash_discards_partial_digest(tmp_path, monkeypatch, interrupt, sta
     monkeypatch.setattr(os, "fstat", stat_after_read)
     result = executors.execute_task(task, policy, cancelled)
     assert (result["state"], result["result"], result["error"]["code"]) == (state, None, code)
+
+
+def _mcp_get_task(server, task_id, **options):
+    result = asyncio.run(server.call_tool("get_task", {"task_id": task_id, **options}))
+    assert not result.is_error
+    return json.loads(result.content[0].text)
+
+
+def _read_result(data):
+    return {"content_b64": base64.b64encode(data).decode("ascii"),
+            "size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def test_mcp_can_preview_retained_file_read_without_submitting_again(paired, tmp_path):
+    pytest.importorskip("mcp")
+    from mcp.server.mcpserver.exceptions import UnexpectedToolError
+
+    _, client, device_id, worker_headers = paired
+    assert heartbeat(client, worker_headers, file_actions=["read"]).status_code == 200
+    body = {**request_body(device_id), "executor_type": "file", "action": "read",
+            "parameters": {"root": "workspace", "path": "manifest.txt"}}
+    submitted = submit(client, body)
+    assert submitted.status_code == 200, submitted.text
+    task_id = submitted.json()["task_id"]
+    task = client.post("/v1/worker/claim", headers=worker_headers).json()["task"]
+    assert task["task_id"] == task_id
+    worker_resource = f"/v1/worker/tasks/{task_id}"
+    assert client.post(worker_resource + "/start", headers=worker_headers).status_code == 200
+    sample = "digest\tlecture café\r\n".encode("utf-8-sig")
+    (tmp_path / "manifest.txt").write_bytes(sample)
+    report = executors.execute_task(task, {"roots": {"workspace": str(tmp_path)}})
+    assert client.post(worker_resource + "/report", headers=worker_headers, json=report).status_code == 200
+    assert client.post(f"/v1/devices/{device_id}/revoke", headers=ADMIN).status_code == 200
+    original = public_task_receipt(lookup(client, device_id))
+    assert original["result"] == report["result"]
+
+    transport = _ControllerTransport(client)
+    server = create_mcp(transport)
+    tool = next(tool for tool in asyncio.run(server.list_tools()) if tool.name == "get_task")
+    assert tool.input_schema["properties"]["include_text"]["default"] is False
+    assert _mcp_get_task(server, task_id) == original
+    assert _mcp_get_task(server, task_id, include_text=False) == original
+    assert _mcp_get_task(server, task_id, include_text=True) == {
+        **original, "text_preview": {"encoding": "utf-8", "text": "digest\tlecture café\r\n"},
+    }
+    resource = f"/v1/tasks/{task_id}"
+    assert transport.requests == [("GET", resource)] * 3
+    assert public_task_receipt(lookup(client, device_id)) == original
+
+    denied = _ControllerTransport(client, headers={})
+    with pytest.raises(UnexpectedToolError) as failure:
+        _mcp_get_task(create_mcp(denied), task_id, include_text=True)
+    assert (failure.value.__cause__.status, failure.value.__cause__.code) == (401, "unauthenticated")
+    assert denied.requests == [("GET", resource)]
+
+
+@pytest.mark.parametrize(("raw", "result_changes", "receipt_changes", "preview"), [
+    (b"", {}, {}, ""),
+    (b"a" * 8192, {}, {}, "a" * 8192),
+    (b"a" * 8193, {}, {}, None),
+    (b"ordinary text", {"sha256": "0" * 64}, {}, None),
+    (b"ordinary text", {"size_bytes": 0}, {}, None),
+    (b"x", {"size_bytes": True}, {}, None),
+    (b"ordinary text", {"content_b64": "e!=="}, {}, None),
+    (b"ordinary text", {"content_b64": "YQ==" * 9000}, {}, None),
+    (b"ordinary text", {"content_b64": None}, {}, None),
+    (b"\xff\xfe", {}, {}, None),
+    (b"x\x00", {}, {}, None),
+    (b"\xc2\x85", {}, {}, None),
+    (b"ordinary text", {}, {"state": "authorized"}, None),
+    (b"ordinary text", {}, {"state": "failed"}, None),
+    (b"ordinary text", {}, {"executor_type": "workspace"}, None),
+    (b"ordinary text", {}, {"action": "sha256"}, None),
+], ids=["empty", "limit", "over-limit", "wrong-hash", "wrong-length", "bool-size", "bad-base64",
+        "oversize-base64", "missing-content", "non-utf8", "nul", "unicode-control",
+        "pending", "failed", "other-executor", "checksum-action"])
+def test_mcp_preview_only_projects_verified_bounded_utf8(raw, result_changes, receipt_changes, preview):
+    pytest.importorskip("mcp")
+    task_id = str(uuid4())
+    raw_result = {**_read_result(raw), **result_changes}
+    original = {"task_id": task_id, "state": "succeeded", "executor_type": "file", "action": "read",
+                "result": raw_result, **receipt_changes}
+
+    def request(method, path, body=None):
+        assert (method, path, body) == ("GET", f"/v1/tasks/{task_id}", None)
+        return original
+
+    expected = public_task_receipt(original)
+    if preview is not None:
+        expected["text_preview"] = {"encoding": "utf-8", "text": preview}
+    server = create_mcp(SimpleNamespace(request=request))
+    assert _mcp_get_task(server, task_id, include_text=True) == expected
+    assert "text_preview" not in original
+    assert _mcp_get_task(server, task_id)["result"] == raw_result
+
+
+def test_mcp_preview_excludes_checksum_results_and_late_recovery_evidence():
+    pytest.importorskip("mcp")
+    task_id = str(uuid4())
+    original_data = _read_result(b"terminal recovery")
+    for task in (
+        {"action": "sha256", "state": "succeeded", "result": {
+            name: original_data[name] for name in ("size_bytes", "sha256")
+        }},
+        {"action": "read", "state": "unknown", "result": None, "recovery_evidence": {
+            "state": "succeeded", "result": original_data,
+        }},
+    ):
+        original = {"task_id": task_id, "executor_type": "file", **task}
+        server = create_mcp(SimpleNamespace(request=lambda *_: original))
+        assert _mcp_get_task(server, task_id, include_text=True) == public_task_receipt(original)
