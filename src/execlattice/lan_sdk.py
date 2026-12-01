@@ -15,7 +15,7 @@ import httpx
 from .agent_operations import valid_operation_id
 from .client import APIError, ControllerClient
 from .execution_outcome import public_task_receipt
-from .protocol import TASK_STATES, TERMINAL_STATES, TaskRequest
+from .protocol import FILE_SHA256_WORKER_HINT, FILE_SHA256_WORKER_UNSUPPORTED, TASK_STATES, TERMINAL_STATES, TaskRequest
 from .worker_identity import execution_owner_id
 
 _OWNER_ID = re.compile(r"[0-9a-f]{32}")
@@ -24,6 +24,7 @@ _CONTROLLER_ERRORS = frozenset({
     "device_offline", "device_revoked", "device_binding_changed",
     "idempotency_key_conflict", "capability_or_policy_denied", "task_not_found",
     "task_cannot_cancel", "task_wait_capacity", "device_execution_unconfirmed",
+    FILE_SHA256_WORKER_UNSUPPORTED,
 })
 
 
@@ -33,7 +34,8 @@ class LanSdkError(RuntimeError):
     def __init__(self, code: str, status: int | None = None):
         self.code = code
         self.status = status
-        super().__init__(code)
+        self.hint = FILE_SHA256_WORKER_HINT if code == FILE_SHA256_WORKER_UNSUPPORTED else None
+        super().__init__(f"{code}. {self.hint}" if self.hint else code)
 
 
 def _canonical_uuid(value: object) -> bool:

@@ -12,7 +12,7 @@ from execlattice.client import APIError, ControllerClient
 from execlattice.controller import create_app
 from execlattice import executors
 from execlattice.lan_sdk import LanReceiptLookup, LanSdkError, LanSession
-from execlattice.protocol import MAX_FILE_SHA256_BYTES
+from execlattice.protocol import FILE_SHA256_WORKER_HINT, FILE_SHA256_WORKER_UNSUPPORTED, MAX_FILE_SHA256_BYTES
 from execlattice.store import Store
 
 ADMIN = {"Authorization": "Bearer " + "a" * 40}
@@ -343,12 +343,27 @@ def test_file_hash_respects_legacy_capabilities_and_preserves_original_receipt(p
     _, client, device_id, worker_headers = paired
     body = {**request_body(device_id), "executor_type": "file", "action": "sha256",
             "parameters": {"root": "workspace", "path": "sample.bin"}}
+    unbound = {key: value for key, value in body.items() if key != "expected_execution_owner_id"}
+    outside_root = {**body, "parameters": {"root": "unlisted", "path": "sample.bin"}}
+    assert_error(submit(client, body), 409, "device_execution_unconfirmed")
+    assert_error(submit(client, unbound), 403, "capability_or_policy_denied")
     legacy = heartbeat(client, worker_headers, mode="read_only", file_actions=["read"])
     assert legacy.status_code == 200 and legacy.json()["file_sha256"] is True
-    assert_error(submit(client, body), 403, "capability_or_policy_denied")
+    assert_error(submit(client, body), 403, FILE_SHA256_WORKER_UNSUPPORTED)
+    assert_error(submit(client, unbound), 403, FILE_SHA256_WORKER_UNSUPPORTED)
+    assert_error(submit(client, outside_root), 403, "capability_or_policy_denied")
+    assert_error(submit(client, {**unbound, "parameters": outside_root["parameters"]}),
+                 403, "capability_or_policy_denied")
+    assert_error(submit(client, {**body, "expected_execution_owner_id": OTHER_OWNER}),
+                 409, "device_binding_changed")
+    assert lookup(client, device_id) is None
+    with LanSession(_ControllerTransport(client), device_id, expected_execution_owner_id=OWNER) as session:
+        with pytest.raises(LanSdkError) as rejected:
+            session.submit("hash-proof", "file", "sha256", body["parameters"])
+        assert (rejected.value.code, rejected.value.status) == (FILE_SHA256_WORKER_UNSUPPORTED, 403)
+        assert FILE_SHA256_WORKER_HINT in str(rejected.value)
 
     assert heartbeat(client, worker_headers, mode="read_only", file_actions=["read", "sha256"]).status_code == 200
-    outside_root = {**body, "parameters": {"root": "unlisted", "path": "sample.bin"}}
     assert_error(submit(client, outside_root), 403, "capability_or_policy_denied")
 
     created = submit(client, body)

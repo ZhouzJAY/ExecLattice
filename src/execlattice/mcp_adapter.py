@@ -5,13 +5,14 @@ from pathlib import Path
 from uuid import UUID
 
 from . import __version__
-from .client import ControllerClient
+from .client import APIError, ControllerClient
 from .execution_outcome import public_task_receipt
 from .protocol import TaskRequest
 
 
 def create_mcp(client: ControllerClient):
     from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
 
     server = MCPServer(
         "ExecLattice",
@@ -63,7 +64,12 @@ def create_mcp(client: ControllerClient):
     @server.tool()
     def sha256_file(device_id: str, root: str, path: str, idempotency_key: str | None = None) -> dict:
         """Queue a checksum within an authorized root. The result contains size and SHA-256 only."""
-        return file_task(device_id, root, path, "sha256", idempotency_key)
+        try:
+            return file_task(device_id, root, path, "sha256", idempotency_key)
+        except APIError as error:
+            if error.hint:
+                raise ToolError(str(error)) from None
+            raise
 
     def project_task(device_id, action, parameters, idempotency_key=None):
         body = TaskRequest(target_device_id=device_id, executor_type="workspace", action=action,

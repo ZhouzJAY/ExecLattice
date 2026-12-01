@@ -12,7 +12,7 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from .protocol import MAX_FILE_SHA256_BYTES, TERMINAL_STATES, new_id, utc_now, validate_transition
+from .protocol import FILE_SHA256_WORKER_UNSUPPORTED, MAX_FILE_SHA256_BYTES, TERMINAL_STATES, new_id, utc_now, validate_transition
 from .security import digest, new_secret
 from .worker_identity import execution_owner_id
 from .worker_session import worker_session_id
@@ -585,9 +585,15 @@ class Store:
                 raise StoreError("device_offline")
             device = json.loads(device_row["document"])
             problem = self._bound_problem(device, request)
-            if problem is not None:
-                raise StoreError(problem, 403 if problem == "capability_or_policy_denied" else 409)
-            if request.get("expected_execution_owner_id") is None and not self._allows(device, request):
+            if problem is not None and problem != "capability_or_policy_denied":
+                raise StoreError(problem)
+            if problem == "capability_or_policy_denied" or (
+                request.get("expected_execution_owner_id") is None and not self._allows(device, request)
+            ):
+                if ((request["executor_type"], request["action"]) == ("file", "sha256")
+                        and self._has_worker_contact(device)
+                        and self._allows(device, {**request, "action": "read"})):
+                    raise StoreError(FILE_SHA256_WORKER_UNSUPPORTED, 403)
                 raise StoreError("capability_or_policy_denied", 403)
             task_id = new_id()
             doc = {

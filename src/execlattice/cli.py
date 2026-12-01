@@ -371,7 +371,10 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except (APIError, StoreError) as exc:
-        print_json({"error": {"code": exc.code}})
+        error = {"code": exc.code}
+        if isinstance(exc, APIError) and exc.hint:
+            error["message"] = exc.hint
+        print_json({"error": error})
         return 1
     except httpx.TransportError:
         print_json(

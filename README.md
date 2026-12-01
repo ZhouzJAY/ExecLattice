@@ -126,7 +126,9 @@ The worker operator can stop the worker with Ctrl+C. To revoke the device creden
 
 ## Check a file's SHA-256
 
-Use a `dev10` controller and worker for checksums. Check that `devices` lists `sha256` in the worker's `file` actions. Mixed-version pairs can continue to use ordinary file reads.
+Use controller and worker versions `dev10` or newer for checksums. Check that `devices` lists `sha256` in the worker's `file` actions. Mixed-version pairs can continue to use ordinary file reads.
+
+If a worker can read the requested root but has not advertised checksums, controllers from `dev11` onward return `file_sha256_worker_unsupported`. Upgrade an older worker and wait for the checksum capability to appear.
 
 The worker streams a regular file up to 256 MiB from a relative path inside an authorized root. The task result contains `size_bytes` and `sha256`. If the worker detects a change during the check, the task fails without returning a checksum. Use a file that is complete and closed by its writer.
 

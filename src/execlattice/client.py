@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .connection import connection_origin
-from .protocol import TERMINAL_STATES
+from .protocol import FILE_SHA256_WORKER_HINT, FILE_SHA256_WORKER_UNSUPPORTED, TERMINAL_STATES
 from .request_timing import timed_function
 from .security import _reject_link_ancestors, read_json, tls_context, validate_url
 
@@ -24,7 +24,9 @@ class APIError(Exception):
     def __init__(self, code: str, status: int):
         self.code = code
         self.status = status
-        super().__init__(f"{code} (HTTP {status})")
+        self.hint = FILE_SHA256_WORKER_HINT if code == FILE_SHA256_WORKER_UNSUPPORTED else None
+        label = f"{code} (HTTP {status})"
+        super().__init__(f"{label}. {self.hint}" if self.hint else label)
 
 
 def _pool_identity(configuration, scope):

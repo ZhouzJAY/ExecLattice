@@ -22,6 +22,10 @@ from .development_protocol import (
 
 PROTOCOL_VERSION = "0.1"
 MAX_FILE_SHA256_BYTES = 256 * 1024 * 1024
+FILE_SHA256_WORKER_UNSUPPORTED = "file_sha256_worker_unsupported"
+FILE_SHA256_WORKER_HINT = (
+    "SHA-256 requires a dev10 or newer worker. Wait for sha256 to appear in the device's file actions."
+)
 TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "timed_out", "unknown"})
 TRANSITIONS: dict[str, frozenset[str]] = {
     "queued": frozenset({"authorized", "failed", "cancelled"}),
