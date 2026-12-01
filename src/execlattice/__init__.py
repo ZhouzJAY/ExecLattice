@@ -1,3 +1,3 @@
 """ExecLattice LAN execution preview."""
 
-__version__ = "0.54.0.dev8"
+__version__ = "0.54.0.dev9"

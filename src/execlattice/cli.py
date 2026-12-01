@@ -261,8 +261,13 @@ def build_parser() -> argparse.ArgumentParser:
     prune.add_argument("--state", type=Path, default=_CONTROLLER_STATE)
     prune.add_argument("--before", required=True, help="Past ISO timestamp including timezone")
     prune.add_argument("--apply", action="store_true")
+    descriptions = {
+        "devices": "Show connection status, SDK readiness, its reason, and advertised capabilities.",
+        "task": "Read the original task state and any separately recorded recovery evidence.",
+        "cancel": "Request cancellation. A cancelling task is still awaiting stop confirmation.",
+    }
     for name in ("devices", "submit", "task", "cancel", "revoke", "audit", "mcp"):
-        command = sub.add_parser(name)
+        command = sub.add_parser(name, description=descriptions.get(name))
         command.add_argument("--config", type=Path, default=_CONTROLLER_STATE / "client.json")
         if name == "submit":
             command.add_argument("--device-id", required=True)

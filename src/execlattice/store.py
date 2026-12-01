@@ -355,8 +355,16 @@ class Store:
                     if 0 <= time.time() - row["last_seen"] < 20
                     else "offline"
                 )
-                doc["sdk_ready"] = bool(doc["status"] == "online" and execution_owner_id(doc["capabilities"])
-                                        and self._has_worker_contact(doc))
+                reason = doc["status"]
+                if reason == "online":
+                    if not execution_owner_id(doc["capabilities"]):
+                        reason = "binding_unconfirmed"
+                    elif not self._has_worker_contact(doc):
+                        reason = "waiting_for_heartbeat"
+                    else:
+                        reason = "ready"
+                doc["readiness_reason"] = reason
+                doc["sdk_ready"] = reason == "ready"
                 out.append(doc)
             return out
 

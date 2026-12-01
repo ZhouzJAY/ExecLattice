@@ -1,9 +1,12 @@
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 
+from execlattice.client import APIError, ControllerClient
 from execlattice.controller import create_app
+from execlattice.lan_sdk import LanReceiptLookup, LanSdkError, LanSession
 from execlattice.store import Store
 
 ADMIN = {"Authorization": "Bearer " + "a" * 40}
@@ -35,25 +38,30 @@ def capabilities(owner=OWNER, *, mode="full"):
     }]
 
 
+def pair_device(store, client, *, owner=OWNER):
+    device_id = str(uuid4())
+    worker_credential = uuid4().hex
+    worker_headers = {"Authorization": "Bearer " + worker_credential}
+    response = client.post("/v1/pair", json={
+        "device_id": device_id,
+        "display_name": "Synthetic worker",
+        "os": "windows",
+        "architecture": "x64",
+        "worker_version": "0.1",
+        "code": store.pairing_code(device_id),
+        "credential": worker_credential,
+        "capabilities": capabilities(owner),
+    })
+    assert response.status_code == 200, response.text
+    return device_id, worker_headers
+
+
 @pytest.fixture
 def paired(tmp_path):
     store = Store(tmp_path / "controller.sqlite3")
     store.initialize(ADMIN["Authorization"].split()[1], AGENT["Authorization"].split()[1])
-    device_id = str(uuid4())
-    worker_credential = uuid4().hex
-    worker_headers = {"Authorization": "Bearer " + worker_credential}
     with TestClient(create_app(store)) as client:
-        response = client.post("/v1/pair", json={
-            "device_id": device_id,
-            "display_name": "Synthetic worker",
-            "os": "windows",
-            "architecture": "x64",
-            "worker_version": "0.1",
-            "code": store.pairing_code(device_id),
-            "credential": worker_credential,
-            "capabilities": capabilities(),
-        })
-        assert response.status_code == 200, response.text
+        device_id, worker_headers = pair_device(store, client)
         yield store, client, device_id, worker_headers
 
 
@@ -92,18 +100,53 @@ def assert_error(response, status, code):
     assert response.json() == {"error": {"code": code}}
 
 
+def assert_readiness(client, device_id, status, reason):
+    response = client.get("/v1/devices", headers=AGENT)
+    assert response.status_code == 200, response.text
+    device = next(device for device in response.json() if device["device_id"] == device_id)
+    assert (device["status"], device["sdk_ready"], device["readiness_reason"]) == (
+        status, reason == "ready", reason,
+    )
+
+
+class _ControllerTransport:
+    def __init__(self, client, headers=AGENT):
+        self.client, self.headers = client, headers
+        self.requests = []
+        self.closed = False
+
+    def request(self, method, path, body=None):
+        self.requests.append((method, urlsplit(path).path))
+        response = self.client.request(method, path, headers=self.headers, json=body)
+        if response.is_error:
+            raise APIError(response.json()["error"]["code"], response.status_code)
+        return response.json()
+
+    def close(self):
+        self.closed = True
+
+
 def test_pairing_and_previous_session_do_not_confirm_live_execution(paired):
     store, client, device_id, worker_headers = paired
     body = request_body(device_id)
-    assert client.get("/v1/devices", headers=AGENT).json()[0]["sdk_ready"] is False
+    assert_readiness(client, device_id, "online", "waiting_for_heartbeat")
     assert_error(submit(client, body), 409, "device_execution_unconfirmed")
 
     assert heartbeat(client, worker_headers).status_code == 200
-    assert client.get("/v1/devices", headers=AGENT).json()[0]["sdk_ready"] is True
+    assert_readiness(client, device_id, "online", "ready")
 
     store.begin_controller_session()
+    assert_readiness(client, device_id, "online", "waiting_for_heartbeat")
     assert_error(submit(client, body), 409, "device_execution_unconfirmed")
     assert lookup(client, device_id) is None
+
+
+def test_readiness_reports_unconfirmed_binding_for_legacy_worker(paired):
+    store, client, _, _ = paired
+    device_id, worker_headers = pair_device(store, client, owner=None)
+    assert_readiness(client, device_id, "online", "binding_unconfirmed")
+    assert heartbeat(client, worker_headers, owner=None).status_code == 200
+    assert_readiness(client, device_id, "online", "binding_unconfirmed")
 
 
 @pytest.mark.parametrize("other_owner", [OTHER_OWNER, None])
@@ -225,3 +268,58 @@ def test_original_receipt_is_scoped_and_survives_revocation(paired):
     for headers, params in ((ADMIN, scope(device_id)), (AGENT, scope(other_device)),
                             (AGENT, scope(device_id, OTHER_OWNER))):
         assert_error(client.get(resource, headers=headers, params=params), 404, "task_not_found")
+
+
+@pytest.mark.parametrize("status", ["offline", "revoked"])
+def test_fresh_sdk_lookup_recovers_scoped_receipt_without_live_worker(paired, monkeypatch, tmp_path, status):
+    store, client, device_id, worker_headers = paired
+    assert heartbeat(client, worker_headers).status_code == 200
+    operation = "read-receipt-after-restart"
+    with LanSession(_ControllerTransport(client), device_id) as session:
+        created = session.submit(operation, "command", "run", {"profile": "proof"})
+        owner_id = session.execution_owner_id
+    task_id = created["task_id"]
+    worker_resource = f"/v1/worker/tasks/{task_id}"
+    claim = client.post("/v1/worker/claim", headers=worker_headers)
+    assert claim.status_code == 200, claim.text
+    assert claim.json()["task"]["task_id"] == task_id
+    assert client.post(worker_resource + "/start", headers=worker_headers).status_code == 200
+    result = {"exit_code": 0, "stdout": "original receipt"}
+    reported = client.post(worker_resource + "/report", headers=worker_headers,
+                           json={"state": "succeeded", "result": result})
+    assert reported.status_code == 200, reported.text
+
+    if status == "offline":
+        with store.transaction() as db:
+            db.execute("UPDATE devices SET last_seen=0 WHERE id=?", (device_id,))
+    else:
+        assert client.post(f"/v1/devices/{device_id}/revoke", headers=ADMIN).status_code == 200
+    store.begin_controller_session()
+    assert_readiness(client, device_id, status, status)
+    with pytest.raises(LanSdkError, match="^device_unavailable$"):
+        LanSession(_ControllerTransport(client), device_id, expected_execution_owner_id=owner_id)
+
+    transport = _ControllerTransport(client)
+    config = tmp_path / "client.json"
+
+    def reopen(path):
+        assert path == config
+        return transport
+
+    monkeypatch.setattr(ControllerClient, "from_file", staticmethod(reopen))
+    with LanReceiptLookup.open(config, device_id, owner_id) as restored:
+        assert not hasattr(restored, "submit")
+        assert not hasattr(restored, "cancel")
+        receipt = restored.query_original(operation)
+        assert (receipt["task_id"], receipt["state"], receipt["result"]) == (task_id, "succeeded", result)
+        assert restored.get_task(task_id) == receipt
+    assert transport.closed
+    assert transport.requests == [("GET", "/v1/task-lookup"), ("GET", f"/v1/tasks/{task_id}")]
+
+    for device, owner, headers in ((str(uuid4()), owner_id, AGENT), (device_id, OTHER_OWNER, AGENT),
+                                   (device_id, owner_id, ADMIN)):
+        with LanReceiptLookup(_ControllerTransport(client, headers), device, owner) as wrong_scope:
+            assert wrong_scope.query_original(operation) is None
+            with pytest.raises(LanSdkError, match="^task_not_found$") as error:
+                wrong_scope.get_task(task_id)
+            assert error.value.status == 404

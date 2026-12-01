@@ -27,7 +27,7 @@ def create_mcp(client: ControllerClient):
 
     @server.tool()
     def list_devices() -> list[dict]:
-        """List authorized devices and their actual declared capabilities."""
+        """List paired devices, declared capabilities, SDK readiness, and its reason."""
         return client.request("GET", "/v1/devices")
 
     @server.tool()
@@ -98,12 +98,12 @@ def create_mcp(client: ControllerClient):
 
     @server.tool()
     def get_task(task_id: str) -> dict:
-        """Get the original task state, command exit code, output, and file evidence."""
+        """Get the original task state, result and any separately recorded recovery evidence."""
         return public_task_receipt(client.request("GET", f"/v1/tasks/{UUID(task_id)}"))
 
     @server.tool()
     def cancel_task(task_id: str) -> dict:
-        """Request cancellation and return the task's current state."""
+        """Request cancellation. A cancelling receipt means the worker has not yet confirmed a stop."""
         return public_task_receipt(client.request("POST", f"/v1/tasks/{UUID(task_id)}/cancel"))
 
     return server

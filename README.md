@@ -96,6 +96,16 @@ $taskId = Read-Host "Original task ID"
 .\.venv\Scripts\execlattice.exe task $taskId
 ```
 
+The CLI `devices` command and the MCP `list_devices` tool return `status`, `sdk_ready`, and `readiness_reason`. A newly paired device can appear `online` before it is ready to run SDK tasks.
+
+| Readiness reason | What the controller knows |
+| --- | --- |
+| `ready` | The device has a known execution owner and the current controller has received its authenticated worker heartbeat. Check the advertised capabilities for the intended task. |
+| `waiting_for_heartbeat` | The device appears online and its owner is known, but the current controller has not confirmed contact with this worker session. |
+| `binding_unconfirmed` | The device appears online without a known execution owner. |
+| `offline` | The device has no recent contact. |
+| `revoked` | The controller has revoked the device credential. |
+
 For Codex, add a local stdio MCP server using the full paths on the controller. Replace the example paths in this configuration.
 
 ```toml
@@ -105,6 +115,8 @@ args = ['mcp', '--config', 'C:\ExecLatticeDemo\.execlattice-lan\controller\clien
 ```
 
 Use `list_devices` to find the worker, then call `read_file` with `root="workspace"` and `path="hello.txt"`. With a full-access worker, `write_project_file` can create `result.txt` using its absolute path on the worker. Use `get_task` to retrieve the original result. Keep that ID when reconnecting. A receipt records the task state and available execution evidence. If a result is missing or unknown, query the original before requesting any further write.
+
+For CLI `cancel` or MCP `cancel_task`, a `cancelling` receipt means the request is pending. Read the same task again to check its recorded outcome. A task may remain `unknown` and later receive separate `recovery_evidence`, such as evidence of a safe stop. The original state is preserved. The receipt covers the named device task and can only confirm the effects it records.
 
 The worker operator can stop the worker with Ctrl+C. To revoke the device credential, run this on the controller, using the original device ID. The revoked worker can no longer accept tasks from this controller.
 
@@ -137,15 +149,23 @@ On 2026-11-25, a maintainer installed the [published v0.54.0.dev8 wheel](https:/
 The SDK binds a session to one paired device. Start the worker and wait for its authenticated heartbeat before opening a session. Pass the chosen device ID explicitly.
 
 ```python
+import json
 from pathlib import Path
+from uuid import uuid4
 
 from execlattice.lan_sdk import LanSession
 
 config = Path(".execlattice-lan/controller/client.json")
+saved = Path(".execlattice-lan/receipt-demo.json")
 device_id = input("Device ID shown on the controller: ").strip()
-operation_id = "demo-read-hello-v1"
+operation_id = f"demo-read-{uuid4().hex}"
 
 with LanSession.open(config, device_id) as session:
+    # Save the binding before submitting so a lost response is recoverable.
+    with saved.open("x", encoding="utf-8") as record:
+        json.dump({"device_id": session.device_id,
+                   "owner_id": session.execution_owner_id,
+                   "operation_id": operation_id}, record)
     submitted = session.submit(operation_id, "file", "read", {
         "root": "workspace",
         "path": "hello.txt",
@@ -155,9 +175,28 @@ with LanSession.open(config, device_id) as session:
     print(receipt["state"] if receipt else "Original submission unconfirmed")
 ```
 
-Choose and save an operation ID and `session.execution_owner_id` before submitting. If the connection breaks, query that same operation with `query_original(operation_id)`. When opening a replacement session, pass the saved owner ID as `expected_execution_owner_id` to verify the binding. The SDK checks both the device and owner before accepting a receipt and leaves unconfirmed work in its original state. It never automatically resubmits a task.
+### Reopen a receipt from a new process
 
-`get_task(task_id)` reads an original task for the current device binding. `cancel(task_id)` returns the task's current cancellation state. A cancellation request can remain pending while the worker stops. A retained session can read its earlier receipts after the device is revoked, while new tasks require a current grant and heartbeat.
+Use the same controller and the original operator's `client.json`. `LanReceiptLookup` looks up stored receipts even when the device is offline or revoked. It exposes only receipt queries. Keep the saved binding private.
+
+```python
+import json
+from pathlib import Path
+
+from execlattice.lan_sdk import LanReceiptLookup
+
+config = Path(".execlattice-lan/controller/client.json")
+binding = json.loads(Path(".execlattice-lan/receipt-demo.json").read_text(encoding="utf-8"))
+
+with LanReceiptLookup.open(config, binding["device_id"], binding["owner_id"]) as receipts:
+    receipt = receipts.query_original(binding["operation_id"])
+    if receipt is None:
+        print("Original submission unconfirmed")
+    else:
+        print(receipt["task_id"], receipt["state"])
+```
+
+Use `get_task(task_id)` on the receipt reader if you already have the task ID. Both queries check the original device, execution owner, and operator. An empty result leaves the submission unconfirmed. Query again if evidence may still arrive. Use `LanSession` for new work after the worker is ready and currently authorized. `LanSession.open` accepts `expected_execution_owner_id` to verify a previously saved binding before submitting. Use a separate saved file for each new operation.
 
 ## Credentials and retained data
 
